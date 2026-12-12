@@ -7,8 +7,8 @@
 #include <BLERemoteCharacteristic.h>
 
 // ===== CẤU HÌNH WI-FI =====
-const char* WIFI_SSID = "TEN_WIFI_24GHZ";
-const char* WIFI_PASS = "MAT_KHAU_WIFI";
+const char* WIFI_SSID = "TUAN BIEN";
+const char* WIFI_PASS = "76767676";
 
 // ===== CẤU HÌNH BLE SENERGY =====
 static const char* TARGET_MAC = "1C:C3:AB:2D:0A:92";
