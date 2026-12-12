@@ -122,7 +122,8 @@ bool sendHexToFF11(const String& hexInput, const String& tag) {
     pWriteChar->writeValue(buf, len, false);
     ok = true;
   } else if (pWriteChar->canWrite()) {
-    ok = pWriteChar->writeValue(buf, len, true);
+    pWriteChar->writeValue(buf, len, true);
+    ok = true;
   } else {
     pWriteChar->writeValue(buf, len, false);
     ok = true;
