@@ -1,4 +1,3 @@
-#include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Update.h>
@@ -6,207 +5,163 @@
 #include <BLEUtils.h>
 #include <BLEClient.h>
 
-// Cau hinh Wi-Fi cho OTA (doi dung thong tin mang nha ban)
-static const char* WIFI_SSID = "TUAN BIEN";
-static const char* WIFI_PASS = "76767676";
+// ===== CẤU HÌNH WI-FI & SENERGY BLE =====
+const char* WIFI_SSID = "TEN_WIFI_CUA_BAN";
+const char* WIFI_PASS = "MAT_KHAU_WIFI";
 
-// Thong tin thiet bi BLE Senergy
-static const char* TARGET_MAC = "1C:C3:AB:2D:0A:92";
-static BLEUUID SVC_UUID((uint16_t)0xFF10);
-static BLEUUID WR_UUID((uint16_t)0xFF11);
-static BLEUUID NT_UUID((uint16_t)0xFF12);
+static BLEUUID SERVICE_UUID("0000ff10-0000-1000-8000-00805f9b34fb");
+static BLEUUID WRITE_UUID  ("0000ff11-0000-1000-8000-00805f9b34fb");
+static BLEUUID NOTIFY_UUID ("0000ff12-0000-1000-8000-00805f9b34fb");
+static const char* TARGET_MAC_STR = "1c:c3:ab:2d:0a:92";
 
-// Khung lenh ghi thu vao FF11
-static uint8_t QUERY_CMD[] = {0x01, 0x03, 0x00, 0x00, 0x00, 0x20, 0x44, 0x12};
-static const unsigned long QUERY_INTERVAL_MS = 3000;
-static const unsigned long RETRY_INTERVAL_MS = 3000;
+// Thay đúng khung lệnh HEX mà app gửi vào 0xFF11 nếu inverter yêu cầu hỏi
+static const uint8_t POLL_CMD[] = {0x01, 0x03, 0x00, 0x00, 0x00, 0x10};
+static const size_t  POLL_CMD_LEN = sizeof(POLL_CMD);
+static const bool    SEND_POLL_CMD = false; // Đổi thành true nếu cần gửi lệnh vào 0xFF11
 
-static WebServer server(80);
+WebServer server(80);
+
+// ===== TRẠNG THÁI & DỮ LIỆU HIỂN THỊ =====
+volatile bool bleConnected = false;
+volatile bool bleNeedConnect = false;
+String bleStatusText = "Dang khoi tao BLE...";
+String lastRawHex = "--";
+unsigned long lastNotifyMs = 0;
+unsigned long lastPollMs = 0;
+
+bool hasGridPower = false;
+int32_t gridPowerW = 0;   // + nhập lưới, - xuất lưới (tùy quy ước sau khi đối chiếu)
+bool hasPvPower = false;
+int32_t pvPowerW = 0;
+
 static BLEClient* pClient = nullptr;
 static BLERemoteCharacteristic* pWriteChar = nullptr;
 static BLERemoteCharacteristic* pNotifyChar = nullptr;
-static volatile bool bleConnected = false;
+static BLEAddress targetAddr(TARGET_MAC_STR);
 
-static void printHexLine(const char* prefix, const uint8_t* data, size_t len) {
-  Serial.printf("[%s] (%u bytes): ", prefix, (unsigned int)len);
+// ===== HÀM CHUYỂN BYTE SANG HEX =====
+String bytesToHex(const uint8_t* data, size_t len) {
+  String out = "";
+  out.reserve(len * 3);
   for (size_t i = 0; i < len; i++) {
-    Serial.printf("%02X ", data[i]);
+    char buf[4];
+    snprintf(buf, sizeof(buf), "%02X%s", data[i], (i + 1 < len) ? " " : "");
+    out += buf;
   }
-  Serial.println();
+  return out;
 }
 
-static void onBleNotify(BLERemoteCharacteristic* chr, uint8_t* data, size_t len, bool isNotify) {
-  (void)chr;
+// ===== HÀM GIẢI MÃ KHUNG HEX TỪ 0xFF12 (CHỈNH LẠI OFFSET BYTE KHI CÓ HEX THỰC TẾ) =====
+void parseSenergyHex(const uint8_t* data, size_t len) {
+  // Ví dụ tạm thời: chỉ phân tích khi đủ độ dài khung tin.
+  // Khi thấy chuỗi HEX trên web, đối chiếu số Lưới & PV trên app rồi cập nhật offset byte tại đây.
+  hasGridPower = false;
+  hasPvPower = false;
+
+  if (len < 6) {
+    return;
+  }
+
+  // Mẫu tham khảo uint16 big-endian (bật thử nếu đúng cấu trúc khung):
+  // uint16_t rawGrid = ((uint16_t)data[2] << 8) | data[3];
+  // uint16_t rawPv   = ((uint16_t)data[4] << 8) | data[5];
+  // gridPowerW = (int16_t)rawGrid;
+  // pvPowerW   = (int32_t)rawPv;
+  // hasGridPower = true;
+  // hasPvPower   = true;
+}
+
+// ===== CALLBACK KHI NHẬN NOTIFY TỪ 0xFF12 =====
+static void notifyCallback(BLERemoteCharacteristic* pBLERemoteCharacteristic,
+                           uint8_t* pData, size_t length, bool isNotify) {
+  (void)pBLERemoteCharacteristic;
   (void)isNotify;
-  if (data && len > 0) {
-    printHexLine("FF12_RX", data, len);
-  }
+  if (pData == nullptr || length == 0) return;
+
+  lastRawHex = bytesToHex(pData, length);
+  lastNotifyMs = millis();
+  bleStatusText = "Da nhan du lieu FF12";
+  parseSenergyHex(pData, length);
+
+  Serial.printf("[FF12_RX %uB] %s\n", (unsigned)length, lastRawHex.c_str());
 }
 
-class SenergyClientCallbacks : public BLEClientCallbacks {
+class ClientCallbacks : public BLEClientCallbacks {
   void onConnect(BLEClient* client) override {
     (void)client;
     bleConnected = true;
-    Serial.println("[BLE] Connected to Senergy.");
+    bleStatusText = "Da ket noi BLE Senergy";
+    Serial.println("[BLE] Connected");
   }
-
   void onDisconnect(BLEClient* client) override {
     (void)client;
     bleConnected = false;
     pWriteChar = nullptr;
     pNotifyChar = nullptr;
-    Serial.println("[BLE] Disconnected.");
+    bleNeedConnect = true;
+    bleStatusText = "Mat ket noi BLE, dang thu lai...";
+    Serial.println("[BLE] Disconnected");
   }
 };
 
-static bool connectAndSubscribe() {
-  if (bleConnected && pClient && pClient->isConnected() && pWriteChar) {
+bool connectToSenergyBle() {
+  if (bleConnected && pClient != nullptr && pClient->isConnected()) {
     return true;
   }
 
-  if (!pClient) {
+  bleConnected = false;
+  bleStatusText = "Dang ket noi 1C:C3:AB:2D:0A:92...";
+
+  if (pClient == nullptr) {
     pClient = BLEDevice::createClient();
-    pClient->setClientCallbacks(new SenergyClientCallbacks());
+    pClient->setClientCallbacks(new ClientCallbacks());
   }
 
-  Serial.printf("[BLE] Connecting %s...\n", TARGET_MAC);
-  BLEAddress address(TARGET_MAC);
-  if (!pClient->connect(address)) {
-    Serial.println("[BLE] Connect failed.");
+  if (!pClient->connect(targetAddr)) {
+    bleStatusText = "Ket noi BLE that bai";
     return false;
   }
 
-  BLERemoteService* service = pClient->getService(SVC_UUID);
-  if (!service) {
-    Serial.println("[BLE] Service 0xFF10 not found.");
+  BLERemoteService* pService = pClient->getService(SERVICE_UUID);
+  if (pService == nullptr) {
+    bleStatusText = "Khong thay Service 0xFF10";
     pClient->disconnect();
     return false;
   }
 
-  pWriteChar = service->getCharacteristic(WR_UUID);
-  pNotifyChar = service->getCharacteristic(NT_UUID);
+  pWriteChar = pService->getCharacteristic(WRITE_UUID);
+  pNotifyChar = pService->getCharacteristic(NOTIFY_UUID);
 
-  if (!pWriteChar || !pNotifyChar) {
-    Serial.println("[BLE] Characteristic FF11 or FF12 not found.");
+  if (pNotifyChar == nullptr) {
+    bleStatusText = "Khong thay Notify 0xFF12";
     pClient->disconnect();
     return false;
   }
 
   if (pNotifyChar->canNotify()) {
-    pNotifyChar->registerForNotify(onBleNotify);
-    Serial.println("[BLE] Subscribed to Notify 0xFF12.");
-  } else {
-    Serial.println("[BLE] Warning: FF12 does not advertise notify.");
+    pNotifyChar->registerForNotify(notifyCallback);
   }
 
   bleConnected = true;
+  bleNeedConnect = false;
+  bleStatusText = "San sang nhan FF12";
   return true;
 }
 
-static void sendQueryToFF11() {
-  if (!bleConnected || !pClient || !pClient->isConnected() || !pWriteChar) {
-    return;
-  }
+void sendPollIfNeeded() {
+  if (!SEND_POLL_CMD || !bleConnected || pWriteChar == nullptr) return;
+  if (millis() - lastPollMs < 3000) return;
+  lastPollMs = millis();
 
-  bool withoutResponse = !pWriteChar->canWrite();
-  pWriteChar->writeValue(QUERY_CMD, sizeof(QUERY_CMD), withoutResponse);
-  printHexLine("FF11_TX", QUERY_CMD, sizeof(QUERY_CMD));
+  if (pWriteChar->canWriteNoResponse()) {
+    pWriteChar->writeValue((uint8_t*)POLL_CMD, POLL_CMD_LEN, false);
+  } else if (pWriteChar->canWrite()) {
+    pWriteChar->writeValue((uint8_t*)POLL_CMD, POLL_CMD_LEN, true);
+  }
 }
 
-static void setupOtaServer() {
-  server.on("/", HTTP_GET, []() {
-    String html = "<h3>ESP32 BLE Test</h3>"
-                  "<p>IP: " + WiFi.localIP().toString() + "</p>"
-                  "<p><a href='/update'>Mo trang nap OTA (.bin)</a></p>";
-    server.send(200, "text/html", html);
-  });
-
-  server.on("/update", HTTP_GET, []() {
-    String html = "<h3>OTA Update (.bin)</h3>"
-                  "<form method='POST' action='/update' enctype='multipart/form-data'>"
-                  "<input type='file' name='update' accept='.bin' required>"
-                  "<button type='submit'>Upload</button>"
-                  "</form>";
-    server.send(200, "text/html", html);
-  });
-
-  server.on(
-    "/update", HTTP_POST,
-    []() {
-      bool ok = !Update.hasError();
-      server.send(200, "text/plain", ok ? "OTA OK! Rebooting..." : "OTA Failed!");
-      delay(500);
-      if (ok) {
-        ESP.restart();
-      }
-    },
-    []() {
-      HTTPUpload& upload = server.upload();
-      if (upload.status == UPLOAD_FILE_START) {
-        Serial.printf("[OTA] Start: %s\n", upload.filename.c_str());
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-          Update.printError(Serial);
-        }
-      } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-          Update.printError(Serial);
-        }
-      } else if (upload.status == UPLOAD_FILE_END) {
-        if (Update.end(true)) {
-          Serial.printf("[OTA] Done: %u bytes\n", upload.totalSize);
-        } else {
-          Update.printError(Serial);
-        }
-      }
-    }
-  );
-
-  server.begin();
-  Serial.println("[OTA] Web server started at /update");
-}
-
-void setup() {
-  Serial.begin(115200);
-  delay(300);
-  Serial.println("=== SENERGY BLE + OTA TEST ===");
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.print("[WiFi] Connecting");
-  unsigned long startWiFi = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - startWiFi < 10000)) {
-    delay(300);
-    Serial.print(".");
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("[WiFi] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
-    setupOtaServer();
-  } else {
-    Serial.println("[WiFi] Not connected yet, BLE still runs.");
-  }
-
-  BLEDevice::init("");
-}
-
-void loop() {
-  server.handleClient();
-
-  static unsigned long lastConnectAttempt = 0;
-  static unsigned long lastQueryTime = 0;
-  unsigned long now = millis();
-
-  if (!bleConnected && (now - lastConnectAttempt >= RETRY_INTERVAL_MS)) {
-    lastConnectAttempt = now;
-    connectAndSubscribe();
-  }
-
-  if (bleConnected && (now - lastQueryTime >= QUERY_INTERVAL_MS)) {
-    lastQueryTime = now;
-    sendQueryToFF11();
-  }
-
-  delay(10);
-}
-
+// ===== GIAO DIỆN WEB & OTA =====
+String buildDashboardHtml() {
+  String ipStr = WiFi.localIP().toString();
+  String gridStr = hasGridPower ? (String(gridPowerW) + " W") : String("-- (cho parse)");
+  String pvStr   = hasPvPower   ? (String(pvPowerW)
