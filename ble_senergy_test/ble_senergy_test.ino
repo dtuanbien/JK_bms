@@ -7,8 +7,8 @@
 #include <BLEClient.h>
 
 // Cau hinh Wi-Fi cho OTA (doi dung thong tin mang nha ban)
-static const char* WIFI_SSID = "TEN_WIFI_NHA_BAN";
-static const char* WIFI_PASS = "MAT_KHAU_WIFI";
+static const char* WIFI_SSID = "TUAN BIEN";
+static const char* WIFI_PASS = "76767676";
 
 // Thong tin thiet bi BLE Senergy
 static const char* TARGET_MAC = "1C:C3:AB:2D:0A:92";
