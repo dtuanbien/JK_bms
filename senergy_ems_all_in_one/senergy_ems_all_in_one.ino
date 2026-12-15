@@ -17,9 +17,9 @@ const char* AP_PASS = "12345678";
 
 #define JK_RX_PIN     16
 #define JK_TX_PIN     17
-#define CAN_TX_PIN    4
-#define CAN_RX_PIN    5
-#define RS485_RX_PIN  25
+#define CAN_TX_PIN    5
+#define CAN_RX_PIN    4
+#define RS485_RX_PIN  27
 #define RS485_TX_PIN  26
 
 WebServer server(80);
