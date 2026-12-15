@@ -1,5 +1,5 @@
 // ============================================================================
-// ESP32 #1: SENERGY 4KW RS485 (CHỌN THANH GHI TRÊN WEB + LƯU FLASH + OTA)
+// ESP32 #1: SENERGY 4KW RS485 (HOÀN CHỈNH: 2 NÚT GỘP CỤM + XỬ LÝ 0.1W & 32-BIT)
 // ============================================================================
 #include <cmath>
 #include <cstdlib>
@@ -17,6 +17,12 @@
 const char* DEFAULT_WIFI_SSID = "TUAN BIEN";
 const char* DEFAULT_WIFI_PASS = "76767676";
 const char* DEFAULT_BMS_IP    = "";
+
+// IP tĩnh mặc định theo cấu hình hệ thống của bạn (nếu Flash chưa lưu IP khác)
+const IPAddress STATIC_LOCAL_IP(192, 168, 1, 200);
+const IPAddress STATIC_GATEWAY(192, 168, 1, 1);
+const IPAddress STATIC_SUBNET(255, 255, 255, 0);
+const IPAddress STATIC_DNS1(8, 8, 8, 8);
 
 const char* AP_SSID = "ESP32_SolarMain";
 const char* AP_PASS = "12345678";
@@ -72,11 +78,12 @@ struct SystemState {
   float loadW = 0.0f, loadA = 0.0f, loadKwhToday = 0.0f;
   float invTempC = 35.0f;
 
-  // Cấu hình địa chỉ thanh ghi lưu trên Flash (0xFFFF = tự động)
   uint16_t pvRegAddr   = 0xFFFF;
   uint16_t gridRegAddr = 0xFFFF;
   uint16_t loadRegAddr = 0xFFFF;
   bool     gridSigned  = false;
+  // 0: Tu dong (1W hoac 0.1W), 1: Nhan 1W, 2: Chia 10 (0.1W), 3: Ghep 32-bit (1W), 4: Ghep 32-bit (0.1W)
+  int      pwrScaleMode = 0;
 
   float batW = 0.0f, batV = 0.0f, batA = 0.0f;
   float batChgKwhToday = 0.0f, batDisKwhToday = 0.0f;
@@ -108,7 +115,9 @@ struct SystemState {
 
   uint16_t rawRegs[16] = {0};
   uint16_t meterCache[REG_METER_COUNT] = {0};
+  uint16_t meterPrev[REG_METER_COUNT]  = {0};
   bool     meterCacheValid[REG_METER_COUNT] = {false};
+  bool     meterPrevValid[REG_METER_COUNT]  = {false};
   uint16_t probeRegBase = 0x1300;
   int      probeCount   = 64;
   String   scanHits     = "Chưa dò thanh ghi";
@@ -132,6 +141,7 @@ struct SystemState {
   uint8_t  activeRs485Fc   = 0x03;
   int      lastRxBytes     = 0;
   String   rs485Diag       = "Đang chờ quét RS485";
+  String   lastActionMsg   = "Sẵn sàng";
   bool     pendingPushCfg  = false;
 };
 
@@ -636,8 +646,13 @@ void cacheBlock(uint16_t startReg, const uint16_t* vals, int count) {
   for (int i = 0; i < count; i++) {
     uint16_t rAddr = (uint16_t)(startReg + i);
     if (rAddr >= REG_METER_BASE && rAddr < (REG_METER_BASE + REG_METER_COUNT)) {
-      st.meterCache[rAddr - REG_METER_BASE] = vals[i];
-      st.meterCacheValid[rAddr - REG_METER_BASE] = true;
+      int k = (int)(rAddr - REG_METER_BASE);
+      if (st.meterCacheValid[k]) {
+        st.meterPrev[k] = st.meterCache[k];
+        st.meterPrevValid[k] = true;
+      }
+      st.meterCache[k] = vals[i];
+      st.meterCacheValid[k] = true;
     }
   }
 }
@@ -673,7 +688,7 @@ void scanRegisterRange(uint16_t startReg, int totalRegs) {
       }
     }
     if (hitCount >= 24) break;
-    delay(60);
+    delay(50);
   }
   char hdr[32];
   snprintf(hdr, sizeof(hdr), "0x%04X..+%d: ", startReg, totalRegs);
@@ -766,50 +781,101 @@ static bool readCachedU16(uint16_t regAddr, uint16_t& outVal) {
   return true;
 }
 
+static bool hasChangedRecently(uint16_t regAddr) {
+  if (regAddr < REG_METER_BASE || regAddr >= (REG_METER_BASE + REG_METER_COUNT)) return false;
+  int idx = (int)(regAddr - REG_METER_BASE);
+  if (!st.meterCacheValid[idx] || !st.meterPrevValid[idx]) return false;
+  return (st.meterCache[idx] != st.meterPrev[idx]);
+}
+
+// Quy đổi thanh ghi theo scale mode (0: tự động 1W/0.1W, 1: 1W, 2: 0.1W, 3: 32-bit 1W, 4: 32-bit 0.1W)
+static float convertRegToWatts(uint16_t regAddr, bool allowSigned) {
+  uint16_t lo = 0;
+  if (!readCachedU16(regAddr, lo)) return 0.0f;
+
+  uint16_t hi = 0;
+  bool hasNext = ((uint32_t)regAddr + 1 < (REG_METER_BASE + REG_METER_COUNT)) && readCachedU16((uint16_t)(regAddr + 1), hi);
+
+  int32_t raw32 = hasNext ? (int32_t)(((uint32_t)hi << 16) | lo) : (int32_t)lo;
+  int32_t raw16 = allowSigned ? (int32_t)((int16_t)lo) : (int32_t)lo;
+
+  switch (st.pwrScaleMode) {
+    case 1: return (float)raw16;
+    case 2: return (float)raw16 * 0.1f;
+    case 3: return hasNext ? (float)raw32 : (float)raw16;
+    case 4: return hasNext ? ((float)raw32 * 0.1f) : ((float)raw16 * 0.1f);
+    default: {
+      // Tự động: nếu số lớn hơn 4500 và chia 10 nằm trong vùng hợp lý (< 4500W) thì dùng 0.1W
+      float v = (float)raw16;
+      if (std::fabs(v) > 4500.0f && std::fabs(v * 0.1f) <= 4500.0f) {
+        return v * 0.1f;
+      }
+      return v;
+    }
+  }
+}
+
 static void applyMeterPowersFromCache() {
   uint16_t v = 0;
 
-  // 1) PV: giữ 0W khi ban đêm (chỉ bật khi đã khóa đúng pvRegAddr)
   if (st.pvRegAddr != 0xFFFF && readCachedU16(st.pvRegAddr, v)) {
-    float pv = (float)v;
+    float pv = convertRegToWatts(st.pvRegAddr, false);
     st.pvW = (isReasonablePowerW(pv) && pv >= 0.0f) ? pv : 0.0f;
   } else {
     st.pvW = 0.0f;
   }
 
-  // 2) Lưới (Grid): ưu tiên gridRegAddr đã khóa; ở AUTO chỉ lấy thanh ghi lưới nhỏ (<= 500W), không lấy 0x130B
   if (st.gridRegAddr != 0xFFFF && readCachedU16(st.gridRegAddr, v)) {
-    float gw = st.gridSigned ? (float)((int16_t)v) : (float)v;
+    float gw = convertRegToWatts(st.gridRegAddr, st.gridSigned);
     st.gridW = isReasonablePowerW(gw) ? gw : 0.0f;
   } else {
     float fallbackGridW = 0.0f;
-    const uint16_t gridCandidates[] = {0x1327, 0x1333, 0x1337};
+    const uint16_t gridCandidates[] = {0x1327, 0x1333, 0x1337, 0x1335};
     for (uint16_t addr : gridCandidates) {
-      if (readCachedU16(addr, v) && v > 0 && v <= 500) {
+      if (readCachedU16(addr, v) && v <= 1500 && (hasChangedRecently(addr) || addr == 0x1327)) {
         fallbackGridW = (float)v;
         break;
+      }
+    }
+    if (fallbackGridW == 0.0f) {
+      for (uint16_t addr : gridCandidates) {
+        if (readCachedU16(addr, v) && v > 0 && v <= 1500) {
+          fallbackGridW = (float)v;
+          break;
+        }
       }
     }
     st.gridW = fallbackGridW;
   }
 
-  // 3) Tải (Load): ưu tiên loadRegAddr đã khóa; ở AUTO loại 0x130B & 0x1335 và chỉ nhận vùng 10..900W
   uint16_t usedGridRaw = 0;
   bool hasGridRaw = (st.gridRegAddr != 0xFFFF) && readCachedU16(st.gridRegAddr, usedGridRaw);
 
   if (st.loadRegAddr != 0xFFFF && readCachedU16(st.loadRegAddr, v)) {
-    float lw = (float)v;
+    float lw = convertRegToWatts(st.loadRegAddr, false);
     st.loadW = (isReasonablePowerW(lw) && lw >= 0.0f) ? lw : 0.0f;
   } else {
     float fallbackLoadW = 0.0f;
-    const uint16_t loadCandidates[] = {0x1337, 0x1327, 0x1333};
+    const uint16_t loadCandidates[] = {0x1337, 0x1335, 0x1333, 0x1327, 0x130B};
     for (uint16_t addr : loadCandidates) {
       uint16_t candVal = 0;
-      if (!readCachedU16(addr, candVal) || candVal < 10 || candVal > 900) continue;
+      if (!readCachedU16(addr, candVal) || candVal < 10 || candVal > 2500) continue;
       if (hasGridRaw && candVal == usedGridRaw) continue;
       if (!hasGridRaw && (float)candVal == st.gridW) continue;
-      fallbackLoadW = (float)candVal;
-      break;
+      if (hasChangedRecently(addr)) {
+        fallbackLoadW = (float)candVal;
+        break;
+      }
+    }
+    if (fallbackLoadW == 0.0f) {
+      for (uint16_t addr : loadCandidates) {
+        uint16_t candVal = 0;
+        if (!readCachedU16(addr, candVal) || candVal < 10 || candVal > 2500) continue;
+        if (hasGridRaw && candVal == usedGridRaw) continue;
+        if (!hasGridRaw && (float)candVal == st.gridW) continue;
+        fallbackLoadW = (float)candVal;
+        break;
+      }
     }
     st.loadW = fallbackLoadW;
   }
@@ -919,6 +985,7 @@ void loadCfgFromFlash() {
   st.gridRegAddr    = prefs.getUShort("grid_reg", 0xFFFF);
   st.loadRegAddr    = prefs.getUShort("load_reg", 0xFFFF);
   st.gridSigned     = prefs.getBool("grid_sgn", false);
+  st.pwrScaleMode   = clampI((int)prefs.getInt("pwr_scl", 0), 0, 4);
 
   st.chargeVoltV    = prefs.getFloat("chg_v", 28.0f);
   st.chargeAh       = clampI((int)prefs.getInt("chg_ah", 70), 10, 100);
@@ -961,6 +1028,7 @@ void saveCfgToFlash() {
   prefs.putUShort("grid_reg", st.gridRegAddr);
   prefs.putUShort("load_reg", st.loadRegAddr);
   prefs.putBool("grid_sgn", st.gridSigned);
+  prefs.putInt("pwr_scl", st.pwrScaleMode);
 
   prefs.putFloat("chg_v", st.chargeVoltV);
   prefs.putInt("chg_ah", st.chargeAh);
@@ -987,6 +1055,25 @@ void saveCfgToFlash() {
   prefs.end();
 }
 
+void applyRegFormArgs() {
+  if (server.hasArg("pv_reg"))   st.pvRegAddr   = parseHexOrDecReg(server.arg("pv_reg"), st.pvRegAddr);
+  if (server.hasArg("grid_reg")) st.gridRegAddr = parseHexOrDecReg(server.arg("grid_reg"), st.gridRegAddr);
+  if (server.hasArg("load_reg")) st.loadRegAddr = parseHexOrDecReg(server.arg("load_reg"), st.loadRegAddr);
+  if (server.hasArg("grid_sgn")) st.gridSigned  = (server.arg("grid_sgn").toInt() != 0);
+  if (server.hasArg("pwr_scl"))  st.pwrScaleMode = clampI(server.arg("pwr_scl").toInt(), 0, 4);
+
+  if (server.hasArg("rx_pin")) {
+    int p = server.arg("rx_pin").toInt();
+    if (p == 27 || p == 16 || p == 18) st.rs485RxPin = p;
+  }
+  if (server.hasArg("rx_pu")) st.rxPullupEn = (server.arg("rx_pu").toInt() != 0);
+  if (server.hasArg("scan_base")) {
+    uint16_t sb = parseHexOrDecReg(server.arg("scan_base"), st.probeRegBase);
+    if (sb != 0xFFFF) st.probeRegBase = sb;
+  }
+  if (server.hasArg("scan_cnt")) st.probeCount = clampI(server.arg("scan_cnt").toInt(), 8, 64);
+}
+
 void initWifiWithFallback() {
   loadCfgFromFlash();
   updateBatteryCapacityCalc();
@@ -994,6 +1081,7 @@ void initWifiWithFallback() {
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(AP_SSID, AP_PASS);
   st.activeIp = WiFi.softAPIP().toString();
+  WiFi.config(STATIC_LOCAL_IP, STATIC_GATEWAY, STATIC_SUBNET, STATIC_DNS1);
   WiFi.begin(st.wifiSsid.c_str(), st.wifiPass.c_str());
   unsigned long t0 = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - t0) < 5000) { server.handleClient(); delay(50); }
@@ -1065,7 +1153,7 @@ void sendMainPage() {
   int batFlow  = (st.batW > 15.0f) ? 1 : ((st.batW < -15.0f) ? -1 : 0);
 
   String html;
-  html.reserve(24000);
+  html.reserve(25000);
   html += "<!doctype html><html lang='vi'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<title>Senergy 4kW · Web Gộp</title><style>"
     "*{box-sizing:border-box}body{font-family:-apple-system,sans-serif;background:#070c17;color:#f1f5f9;margin:0;padding:12px 12px 72px 12px;max-width:680px;margin-inline:auto}"
@@ -1088,16 +1176,19 @@ void sendMainPage() {
     ".cells{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-top:8px}.c{background:#0b1220;border:1px solid #1e293b;border-radius:10px;padding:6px;text-align:center;font-size:11px}.c b{display:block;color:#38bdf8;font-size:14px}"
     ".diag-box{background:#081426;border:1px solid #0284c7;border-radius:10px;padding:8px;margin:7px 0;font-size:12px;color:#7dd3fc;font-weight:700}"
     ".can-pill{background:#081f18;border:1px solid #16a34a;border-radius:10px;padding:8px;margin:7px 0;font-size:12px;color:#86efac;font-weight:700}"
+    ".act-pill{background:#172554;border:1px solid #3b82f6;border-radius:10px;padding:7px 9px;margin:7px 0;font-size:12px;color:#bfdbfe;font-weight:700}"
     ".raw-box{background:#0b1220;border:1px dashed #33486e;border-radius:10px;padding:8px;margin-top:7px;font-family:monospace;font-size:11px;word-break:break-word}"
     ".row{display:flex;justify-content:space-between;align-items:center;margin:8px 0;gap:8px;font-size:13px}"
     ".chk-lbl{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:700}"
     "input[type='checkbox']{width:17px;height:17px;accent-color:#0284c7}"
-    "input[type='number'],input[type='text'],select{width:126px;padding:6px 8px;border-radius:7px;border:1px solid #3b4d70;background:#0b1220;color:#fff}"
-    "button.act,a.btn{display:block;text-align:center;text-decoration:none;padding:10px;border-radius:9px;border:0;background:#0284c7;color:#fff;font-weight:700;width:100%;margin-top:8px;cursor:pointer}"
-    "button.scan{background:#0d9488}button.rst{background:#b91c1c;margin-top:10px}a.sec{background:#334155}"
+    "input[type='number'],input[type='text'],select{width:136px;padding:6px 8px;border-radius:7px;border:1px solid #3b4d70;background:#0b1220;color:#fff}"
+    ".btn-pair{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}"
+    "button.act,a.btn{display:block;text-align:center;text-decoration:none;padding:10px;border-radius:9px;border:0;background:#0284c7;color:#fff;font-weight:700;width:100%;cursor:pointer}"
+    ".btn-pair button.act{margin-top:0}"
+    "button.scan{background:#0d9488}button.rst{background:#b91c1c;margin-top:10px}a.sec{background:#334155;margin-top:8px}"
     ".bnav{position:fixed;left:0;right:0;bottom:0;background:#0c1322;border-top:1px solid #1e293b;display:grid;grid-template-columns:repeat(3,1fr);padding:7px 6px}"
     ".bnav a{text-align:center;text-decoration:none;color:#94a3b8;font-size:11px;font-weight:700}"
-    "</style></head><body>";
+    "</style></head><body><div id='app-root'>";
 
   html += "<div class='top'><b>Senergy 4kW · Web Gộp</b><div class='clk'>● " + String(clockBuf) + " · " + st.activeIp + "</div></div>";
 
@@ -1151,14 +1242,22 @@ void sendMainPage() {
   html += "<div class='box'><b>Chẩn đoán RS485 & Gán thanh ghi (Lưu Flash)</b>"
     "<div class='diag-box'>" + rs485Line + "</div>"
     "<div class='can-pill'>" + canBadgeTxt + "</div>"
+    "<div class='act-pill'>Trạng thái thao tác: " + st.lastActionMsg + "</div>"
     "<div class='raw-box'><b>Test TX/RX thô:</b><br>" + st.rawProbeHex +
     (st.lastAsciiFrame.length() > 0 ? ("<br><b>ASCII 7E..0D:</b> " + st.lastAsciiFrame + "<br><b>Giải mã:</b> " + st.asciiDecodeInfo) : "") + "</div>"
     "<div class='raw-box'><b>Raw " + String(probeHex) + ":</b><br>" + rawList + "</div>"
     "<div class='raw-box'><b>Kết quả dò:</b><br>" + st.scanHits + "</div>"
-    "<form method='POST' action='/scan-regs'>"
+    "<form method='POST' action='/save-regs'>"
     "<div class='row'><span>Thanh ghi PV (Hex/AUTO)</span><input type='text' name='pv_reg' value='" + fmtRegAddr(st.pvRegAddr) + "'></div>"
     "<div class='row'><span>Thanh ghi Lưới (Hex/AUTO)</span><input type='text' name='grid_reg' value='" + fmtRegAddr(st.gridRegAddr) + "'></div>"
     "<div class='row'><span>Thanh ghi Load (Hex/AUTO)</span><input type='text' name='load_reg' value='" + fmtRegAddr(st.loadRegAddr) + "'></div>"
+    "<div class='row'><span>Đơn vị / Kiểu thanh ghi CS</span><select name='pwr_scl'>"
+    "<option value='0'" + String(st.pwrScaleMode == 0 ? " selected" : "") + ">Tự động (1W / 0.1W)</option>"
+    "<option value='1'" + String(st.pwrScaleMode == 1 ? " selected" : "") + ">16-bit × 1 W</option>"
+    "<option value='2'" + String(st.pwrScaleMode == 2 ? " selected" : "") + ">16-bit × 0.1 W</option>"
+    "<option value='3'" + String(st.pwrScaleMode == 3 ? " selected" : "") + ">32-bit × 1 W</option>"
+    "<option value='4'" + String(st.pwrScaleMode == 4 ? " selected" : "") + ">32-bit × 0.1 W</option>"
+    "</select></div>"
     "<div class='row'><span>Lưới có số âm (Bán lưới)</span><select name='grid_sgn'>"
     "<option value='0'" + String(!st.gridSigned ? " selected" : "") + ">Không (0..65535)</option>"
     "<option value='1'" + String(st.gridSigned ? " selected" : "") + ">Có (int16 âm/dương)</option>"
@@ -1174,7 +1273,10 @@ void sendMainPage() {
     "</select></div>"
     "<div class='row'><span>Địa chỉ dò (Hex)</span><input type='text' name='scan_base' value='" + String(probeHex) + "'></div>"
     "<div class='row'><span>Số thanh ghi</span><input type='number' min='8' max='64' step='8' name='scan_cnt' value='" + String(st.probeCount) + "'></div>"
-    "<button class='act scan' type='submit'>Lưu thanh ghi & Dò RS485</button></form>"
+    "<div class='btn-pair'>"
+    "<button class='act' type='submit'>Lưu thanh ghi</button>"
+    "<button class='act scan' type='submit' formaction='/scan-only'>Dò RS485</button>"
+    "</div></form>"
     "<a class='btn sec' href='/wifi'>Cài lại Wi-Fi</a></div>";
 
   html += "<form class='box' method='POST' action='/save'><b>Thiết lập dàn xả BMS & Pin (IP ESP32 #2 tự nhận)</b>"
@@ -1191,37 +1293,46 @@ void sendMainPage() {
 
   html += "<form class='box' method='POST' action='/update' enctype='multipart/form-data'><b>OTA ESP32 #1 (.bin)</b>"
     "<input type='file' name='update' accept='.bin' required style='width:100%;margin-top:6px'><button class='act' type='submit'>Nạp OTA</button></form>"
-    "<nav class='bnav'><a href='#sec-3d'>Tổng quan</a><a href='#sec-stat'>Thống kê</a><a href='#sec-info'>8 Cell</a></nav>"
-    "<script>setInterval(function(){if(document.activeElement&&['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName))return;fetch('/',{cache:'no-store'}).then(r=>r.text()).then(t=>{var d=new DOMParser().parseFromString(t,'text/html');document.body.innerHTML=d.body.innerHTML;}).catch(()=>{});},3000);</script></body></html>";
+    "</div><nav class='bnav'><a href='#sec-3d'>Tổng quan</a><a href='#sec-stat'>Thống kê</a><a href='#sec-info'>8 Cell</a></nav>"
+    "<script>(function(){var busy=false;setInterval(function(){if(busy)return;if(document.activeElement&&['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName))return;busy=true;fetch('/',{cache:'no-store'}).then(function(r){return r.text();}).then(function(t){var d=new DOMParser().parseFromString(t,'text/html');var nr=d.getElementById('app-root');var cr=document.getElementById('app-root');if(nr&&cr){cr.innerHTML=nr.innerHTML;}}).catch(function(){}).finally(function(){busy=false;});},3000);})();</script></body></html>";
 
   server.send(200, "text/html; charset=utf-8", html);
 }
 
 void setupWeb() {
   server.on("/", HTTP_GET, sendMainPage);
+
+  server.on("/save-regs", HTTP_POST, []() {
+    applyRegFormArgs();
+    saveCfgToFlash();
+    initRs485Uart(RS485_BAUD, st.activeRs485Cfg);
+    applyMeterPowersFromCache();
+    st.lastActionMsg = "Đã lưu thanh ghi: PV=" + fmtRegAddr(st.pvRegAddr) +
+                       ", Lưới=" + fmtRegAddr(st.gridRegAddr) +
+                       ", Load=" + fmtRegAddr(st.loadRegAddr);
+    server.sendHeader("Location", "/"); server.send(303);
+  });
+
+  server.on("/scan-only", HTTP_POST, []() {
+    applyRegFormArgs();
+    saveCfgToFlash();
+    initRs485Uart(RS485_BAUD, st.activeRs485Cfg);
+    scanRegisterRange(st.probeRegBase, st.probeCount);
+    applyMeterPowersFromCache();
+    char b[12]; snprintf(b, sizeof(b), "0x%04X", st.probeRegBase);
+    st.lastActionMsg = "Đã dò RS485 @" + String(b) + " (+" + String(st.probeCount) + " reg)";
+    server.sendHeader("Location", "/"); server.send(303);
+  });
+
   server.on("/scan-regs", HTTP_POST, []() {
-    if (server.hasArg("pv_reg"))   st.pvRegAddr   = parseHexOrDecReg(server.arg("pv_reg"), st.pvRegAddr);
-    if (server.hasArg("grid_reg")) st.gridRegAddr = parseHexOrDecReg(server.arg("grid_reg"), st.gridRegAddr);
-    if (server.hasArg("load_reg")) st.loadRegAddr = parseHexOrDecReg(server.arg("load_reg"), st.loadRegAddr);
-    if (server.hasArg("grid_sgn")) st.gridSigned  = (server.arg("grid_sgn").toInt() != 0);
-
-    if (server.hasArg("rx_pin")) {
-      int p = server.arg("rx_pin").toInt();
-      if (p == 27 || p == 16 || p == 18) st.rs485RxPin = p;
-    }
-    if (server.hasArg("rx_pu")) st.rxPullupEn = (server.arg("rx_pu").toInt() != 0);
-    if (server.hasArg("scan_base")) {
-      uint16_t sb = parseHexOrDecReg(server.arg("scan_base"), st.probeRegBase);
-      if (sb != 0xFFFF) st.probeRegBase = sb;
-    }
-    if (server.hasArg("scan_cnt")) st.probeCount = clampI(server.arg("scan_cnt").toInt(), 8, 64);
-
+    applyRegFormArgs();
     saveCfgToFlash();
     initRs485Uart(RS485_BAUD, st.activeRs485Cfg);
     scanRegisterRange(st.probeRegBase, st.probeCount);
     applyMeterPowersFromCache();
     server.sendHeader("Location", "/"); server.send(303);
   });
+
   server.on("/save", HTTP_POST, []() {
     if (server.hasArg("bms_ip")) {
       String ip = server.arg("bms_ip"); ip.trim();
@@ -1257,10 +1368,12 @@ void setupWeb() {
       writeSingleReg(st.activeRs485Id, 0x0118, (uint16_t)clampI(getActiveDischargePowerW(), 0, 4000));
     } else st.pendingPushCfg = true;
 
+    st.lastActionMsg = "Đã lưu cấu hình dàn xả & pin";
     server.sendHeader("Location", "/"); server.send(303);
   });
   server.on("/reset-kwh", HTTP_POST, []() {
     resetDailyKwhCounters();
+    st.lastActionMsg = "Đã reset kWh hôm nay";
     server.sendHeader("Location", "/"); server.send(303);
   });
   server.on("/wifi", HTTP_GET, []() {
