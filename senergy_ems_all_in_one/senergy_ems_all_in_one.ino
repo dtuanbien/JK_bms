@@ -3,10 +3,8 @@
 #include <Update.h>
 #include <HardwareSerial.h>
 
-const char* WIFI_SSID = "TUAN BIEN";
-const char* WIFI_PASS = "76767676";
-const char* AP_SSID   = "SENERGY_485";
-const char* AP_PASS   = "12345678";
+const char* AP_SSID = "SENERGY_485";
+const char* AP_PASS = "12345678";
 
 #define RS485_RX_PIN 27
 #define RS485_TX_PIN 26
@@ -143,10 +141,9 @@ void processScan() {
 void setup() {
   Serial.begin(115200);
   RS485.begin(activeBaud, SERIAL_8N1, RS485_RX_PIN, RS485_TX_PIN);
-  WiFi.mode(WIFI_AP_STA);
+
+  WiFi.mode(WIFI_AP);
   WiFi.softAP(AP_SSID, AP_PASS);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  delay(3000);
 
   server.on("/", handleRoot);
   server.on("/setcfg", HTTP_GET, handleSetCfg);
